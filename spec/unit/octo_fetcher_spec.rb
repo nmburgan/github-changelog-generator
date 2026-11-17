@@ -494,6 +494,25 @@ describe GitHubChangelogGenerator::OctoFetcher do
         expect(dt).to eq(Time.parse("2015-03-04 19:01:48 UTC"))
       end
     end
+
+    context "when GitHub lists no commit", :offline do
+      let(:options) { { user: "owner", project: "repo", release_branch: "main", since_commit: "2020-01-01 00:00:00" } }
+
+      it "asks for the commit list once and then for the commit of the tag" do
+        json = { "Content-Type" => "application/json" }
+        list = stub_request(:get, %r{\Ahttps://api\.github\.com/repos/owner/repo/commits\?})
+               .to_return(status: 200, headers: json, body: "[]")
+        stub_request(:get, "https://api.github.com/repos/owner/repo/commits/abc")
+          .to_return(status: 200, headers: json, body: JSON.generate(sha: "abc", commit: { committer: { date: "2020-01-02T00:00:00Z" } }))
+
+        date = fetcher.fetch_date_of_tag("name" => "v1", "commit" => { "sha" => "abc" })
+
+        aggregate_failures do
+          expect(date).to eq(Time.utc(2020, 1, 2))
+          expect(list).to have_been_requested.once
+        end
+      end
+    end
   end
 
   describe "#querystring_as_hash" do
@@ -584,6 +603,147 @@ describe GitHubChangelogGenerator::OctoFetcher do
 
       it "returns commits" do
         expect(subject.last["sha"]).to eq("4c2d6d1ed58bdb24b870dcb5d9f2ceed0283d69d")
+      end
+    end
+  end
+
+  context "when GraphQL can be used", :offline do
+    def stub_rest(path, body)
+      stub_request(:get, "https://api.github.com/repos/owner/repo/#{path}")
+        .to_return(status: 200, headers: json, body: JSON.generate(body))
+    end
+
+    let(:options) { { user: "owner", project: "repo", token: VALID_TOKEN, graphql: true } }
+    let(:graphql) { instance_double(GitHubChangelogGenerator::GraphQLFetcher) }
+    let(:json) { { "Content-Type" => "application/json" } }
+    let(:events_url) { "https://api.github.com/repos/owner/repo/issues/1/events?per_page=100" }
+
+    before do
+      allow(GitHubChangelogGenerator::GraphQLFetcher)
+        .to receive(:new).with(an_instance_of(Octokit::Client), "owner", "repo").and_return(graphql)
+    end
+
+    describe "#fetch_events_async" do
+      it "takes the events that GraphQL returns and asks the REST API for the other items" do
+        issues = [{ "number" => 1 }, { "number" => 2 }]
+        allow(graphql).to receive(:events).with(issues).and_return(1 => [{ "event" => "closed", "commit_id" => nil }])
+        stub_rest("issues/2/events?per_page=100", [{ event: "merged", commit_id: "abc" }])
+
+        fetcher.fetch_events_async(issues)
+
+        expect(issues).to eq([{ "number" => 1, "events" => [{ "event" => "closed", "commit_id" => nil }] },
+                              { "number" => 2, "events" => [{ "event" => "merged", "commit_id" => "abc" }] }])
+      end
+    end
+
+    shared_examples_for "a run on the REST API alone" do
+      it "asks the REST API for the events and creates no GraphQL fetcher" do
+        stub_request(:get, events_url)
+          .to_return(status: 200, headers: json, body: JSON.generate([{ event: "closed", commit_id: nil }]))
+        item = { "number" => 1 }
+
+        fetcher.fetch_events_async([item])
+
+        aggregate_failures do
+          expect(item["events"]).to eq([{ "event" => "closed", "commit_id" => nil }])
+          expect(GitHubChangelogGenerator::GraphQLFetcher).not_to have_received(:new)
+        end
+      end
+    end
+
+    context "without a token" do
+      let(:options) { { user: "owner", project: "repo", graphql: true } }
+
+      before { stub_const("ENV", ENV.to_hash.merge("CHANGELOG_GITHUB_TOKEN" => nil, "OCTOKIT_ACCESS_TOKEN" => nil)) }
+
+      it_behaves_like "a run on the REST API alone"
+    end
+
+    context "with a GitHub Enterprise endpoint" do
+      let(:options) { { user: "owner", project: "repo", token: VALID_TOKEN, graphql: true, github_endpoint: "https://github.example.com/api/v3/" } }
+      let(:events_url) { "https://github.example.com/api/v3/repos/owner/repo/issues/1/events?per_page=100" }
+
+      it_behaves_like "a run on the REST API alone"
+    end
+
+    context "with graphql turned off" do
+      let(:options) { { user: "owner", project: "repo", token: VALID_TOKEN, graphql: false } }
+
+      it_behaves_like "a run on the REST API alone"
+    end
+
+    describe "#fetch_comments_async" do
+      it "takes the comments that GraphQL returns and asks the REST API for the other pull requests" do
+        prs = [{ "number" => 1 }, { "number" => 2 }]
+        allow(graphql).to receive(:comments).with(prs).and_return(1 => [{ "body" => "from GraphQL" }])
+        stub_rest("issues/2/comments?per_page=100", [{ body: "from REST" }])
+
+        fetcher.fetch_comments_async(prs)
+
+        expect(prs).to eq([{ "number" => 1, "comments" => [{ "body" => "from GraphQL" }] },
+                           { "number" => 2, "comments" => [{ "body" => "from REST" }] }])
+      end
+    end
+
+    it "warns and uses the REST API for the rest of the run when a GraphQL request fails" do
+      allow(GitHubChangelogGenerator::GraphQLFetcher).to receive(:new).and_call_original
+      graphql_request = stub_request(:post, "https://api.github.com/graphql").to_return(status: 502)
+      allow(GitHubChangelogGenerator::Helper.log).to receive(:warn)
+      stub_rest("issues/1/events?per_page=100", [{ event: "closed", commit_id: nil }])
+      stub_rest("issues/1/comments?per_page=100", [{ body: "a comment" }])
+      item = { "number" => 1 }
+
+      fetcher.fetch_events_async([item])
+      fetcher.fetch_comments_async([item])
+
+      aggregate_failures do
+        expect(item).to eq("number" => 1, "events" => [{ "event" => "closed", "commit_id" => nil }], "comments" => [{ "body" => "a comment" }])
+        expect(GitHubChangelogGenerator::Helper.log).to have_received(:warn).with(/Octokit::BadGateway/)
+        expect(graphql_request).to have_been_requested.once
+      end
+    end
+
+    describe "#fetch_date_of_tag" do
+      let(:tag) { { "name" => "v1", "commit" => { "sha" => "abc" } } }
+      let(:date) { Time.utc(2020, 1, 1) }
+
+      before { allow(fetcher).to receive(:commits).and_return([]) }
+
+      it "returns the date GraphQL has for the commit of the tag, and asks GraphQL for the dates once" do
+        allow(graphql).to receive(:tag_dates).and_return("abc" => date)
+
+        dates = Array.new(2) { fetcher.fetch_date_of_tag(tag) }
+
+        aggregate_failures do
+          expect(dates).to eq([date, date])
+          expect(graphql).to have_received(:tag_dates).once
+        end
+      end
+
+      it "loads the commit list, so that a load that fails stops the run" do
+        allow(graphql).to receive(:tag_dates).and_return("abc" => date)
+        allow(fetcher).to receive(:commits).and_raise(Octokit::BadGateway)
+
+        expect { fetcher.fetch_date_of_tag(tag) }.to raise_error(Octokit::BadGateway)
+      end
+
+      it "asks the REST API when GraphQL has no date for the commit" do
+        allow(graphql).to receive(:tag_dates).and_return({})
+        stub_rest("commits/abc", { sha: "abc", commit: { committer: { date: "2020-01-02T00:00:00Z" } } })
+
+        expect(fetcher.fetch_date_of_tag(tag)).to eq(Time.utc(2020, 1, 2))
+      end
+
+      it "asks the REST API, and GraphQL no more, when the tag dates can't be fetched" do
+        allow(graphql).to receive(:tag_dates).and_raise(StandardError)
+        stub_rest("commits/abc", { sha: "abc", commit: { committer: { date: "2020-01-02T00:00:00Z" } } })
+
+        dates = Array.new(2) { fetcher.fetch_date_of_tag(tag) }
+
+        aggregate_failures do
+          expect(dates).to eq([Time.utc(2020, 1, 2), Time.utc(2020, 1, 2)])
+          expect(graphql).to have_received(:tag_dates).once
+        end
       end
     end
   end

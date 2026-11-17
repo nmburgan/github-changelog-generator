@@ -8,6 +8,12 @@ describe GitHubChangelogGenerator::Parser do
     allow(Kernel).to receive(:abort)
   end
 
+  describe ".default_options" do
+    it "turns graphql on" do
+      expect(described_class.default_options.to_hash).to include(graphql: true)
+    end
+  end
+
   describe ".parse_options" do
     context "when required arguments are given" do
       let(:argv) { ["--user", "the user", "--project", "the_project"] }
@@ -48,6 +54,14 @@ describe GitHubChangelogGenerator::Parser do
 
       it "uses the values from the arguments" do
         expect { described_class.parse_options(argv) }.to output(/stronger_project/).to_stdout
+      end
+    end
+
+    context "when --no-graphql is given" do
+      let(:argv) { ["--user", "the user", "--project", "the_project", "--no-graphql"] }
+
+      it "turns graphql off" do
+        expect { described_class.parse_options(argv) }.to output(/:graphql=>false/).to_stdout
       end
     end
   end

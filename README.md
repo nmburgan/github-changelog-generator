@@ -172,6 +172,8 @@ See: https://developer.github.com/v3/#rate-limiting
 
 It's time to create this token! (Or, wait an hour for GitHub to reset your unauthenticated request limit.)
 
+A token also saves you requests: with one, the script fetches events, tag dates and pull request comments in batches through GitHub's GraphQL API. Run it with `--no-graphql` if you want them fetched through the REST API only.
+
 ## Migrating from a manual changelog
 
 Knowing how dedicated you are to your project, you probably haven't been waiting for `github-changelog-generator` to keep a changelog.

@@ -193,6 +193,9 @@ module GitHubChangelogGenerator
         opts.on("--cache-log CACHE-LOG", "Filename to use for cache log. Default is github-changelog-logger.log in a temporary directory.") do |cache_log|
           options[:cache_log] = cache_log
         end
+        opts.on("--[no-]graphql", "Fetch events, tag dates and comments in batches through the GitHub GraphQL API when a token is given. Default is true.") do |graphql|
+          options[:graphql] = graphql
+        end
         opts.on("--config-file CONFIG-FILE", "Path to configuration file. Default is .github_changelog_generator.") do |config_file|
           options[:config_file] = config_file
         end

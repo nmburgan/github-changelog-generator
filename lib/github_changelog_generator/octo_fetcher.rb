@@ -5,6 +5,7 @@ require "async"
 require "async/barrier"
 require "async/semaphore"
 require "async/http/faraday"
+require_relative "graphql_fetcher"
 
 module GitHubChangelogGenerator
   # A Fetcher responsible for all requests to GitHub and all basic manipulation with related data
@@ -208,7 +209,10 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
     # @param [Array] issues
     # @return [Void]
     def fetch_events_async(issues)
-      fetched_count = 0
+      events = from_graphql { |graphql| graphql.events(issues) }
+      covered, remaining = issues.partition { |issue| events.key?(issue["number"]) }
+      covered.each { |issue| issue["events"] = events[issue["number"]] }
+      fetched_count = covered.size
       mutex = Mutex.new
       # Add accept option explicitly for disabling the warning of preview API.
       preview = { accept: Octokit::Preview::PREVIEW_TYPES[:project_card_events] }
@@ -219,7 +223,7 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
       Sync do
         client = self.client
 
-        issues.each do |issue|
+        remaining.each do |issue|
           semaphore.async do
             issue["events"] = []
             iterate_pages(client, "issue_events", issue["number"], **preview) do |new_event|
@@ -245,13 +249,16 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
     # @param [Array] prs The array of PRs.
     # @return [Void] No return; PRs are updated in-place.
     def fetch_comments_async(prs)
+      comments = from_graphql { |graphql| graphql.comments(prs) }
+      covered, remaining = prs.partition { |pr| comments.key?(pr["number"]) }
+      covered.each { |pr| pr["comments"] = comments[pr["number"]] }
       barrier = Async::Barrier.new
       semaphore = Async::Semaphore.new(MAXIMUM_CONNECTIONS, parent: barrier)
 
       Sync do
         client = self.client
 
-        prs.each do |pr|
+        remaining.each do |pr|
           semaphore.async do
             pr["comments"] = []
             iterate_pages(client, "issue_comments", pr["number"]) do |new_comment|
@@ -273,6 +280,14 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
     #
     # @return [Time] time of specified tag
     def fetch_date_of_tag(tag)
+      @tag_dates ||= from_graphql(&:tag_dates)
+      if (date = @tag_dates[tag["commit"]["sha"]])
+        # Load the commit list as the lookup below does. A request that fails here stops the run,
+        # while the generator rescues the errors of later commit lookups
+        commits
+        return date
+      end
+
       commit_data = fetch_commit(tag["commit"]["sha"])
       commit_data = stringify_keys_deep(commit_data.to_hash)
 
@@ -374,6 +389,23 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
     end
 
     private
+
+    # Ask the GraphQL API, and leave everything to the REST API when GraphQL can't be used or fails
+    #
+    # @yield [GraphQLFetcher] The fetcher to ask
+    #
+    # @return [Hash] what the block returns, or an empty Hash when the REST API has to answer
+    def from_graphql
+      # GitHub Enterprise has GraphQL under another path
+      usable = @options[:graphql] && !@options[:github_endpoint] && client.token_authenticated?
+      return {} if @graphql_failed || !usable
+
+      yield GraphQLFetcher.new(client, @user, @project)
+    rescue StandardError => e
+      Helper.log.warn "Warning: GraphQL request failed (#{e.class}: #{e.message}). Using the REST API instead."
+      @graphql_failed = true
+      {}
+    end
 
     # @param [Set] shas
     # @param [Object] sha

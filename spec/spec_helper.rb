@@ -71,4 +71,10 @@ RSpec.configure do |config|
   config.order = :random
 
   Kernel.srand config.seed
+
+  # A request without a stub fails an example tagged :offline. VCR would let
+  # it reach GitHub.
+  config.around(:each, :offline) do |example|
+    VCR.turned_off { example.run }
+  end
 end

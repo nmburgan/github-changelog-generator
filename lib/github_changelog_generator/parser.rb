@@ -80,6 +80,7 @@ module GitHubChangelogGenerator
           removed_prefix: "**Removed:**",
           security_prefix: "**Security fixes:**",
           http_cache: true,
+          graphql: true,
           require: [],
           config_file: ".github_changelog_generator"
         )
