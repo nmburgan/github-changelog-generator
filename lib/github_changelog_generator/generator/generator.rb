@@ -148,7 +148,7 @@ module GitHubChangelogGenerator
       @issues = options[:issues] ? get_filtered_issues(issues) : []
 
       fetch_events_for_issues_and_pr
-      detect_actual_closed_dates(@issues + @pull_requests)
+      detect_actual_closed_dates(@issues)
       prs_left = add_first_occurring_tag_to_prs(@sorted_tags, @pull_requests)
 
       # PRs in prs_left will be untagged, not in release branch, and not
