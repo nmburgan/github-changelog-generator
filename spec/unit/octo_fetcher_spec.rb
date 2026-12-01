@@ -605,6 +605,101 @@ describe GitHubChangelogGenerator::OctoFetcher do
         expect(subject.last["sha"]).to eq("4c2d6d1ed58bdb24b870dcb5d9f2ceed0283d69d")
       end
     end
+
+    context "when GitHub lists the commits of a branch", :offline do
+      let(:options) { { user: "owner", project: "repo", release_branch: "main" } }
+      let(:url) { "https://api.github.com/repos/owner/repo/commits?per_page=100&sha=main" }
+      let(:json) { { "Content-Type" => "application/json" } }
+
+      it "returns the commits of every page as Hashes with all their fields, newest first" do
+        first_page = stub_request(:get, url).to_return(
+          status: 200,
+          headers: json.merge("Link" => %(<#{url}&page=2>; rel="next", <#{url}&page=2>; rel="last")),
+          body: JSON.generate([{ sha: "b", commit: { author: { date: "2020-01-02T00:00:00Z" }, message: "Second" }, parents: [{ sha: "a" }] }])
+        )
+        second_page = stub_request(:get, "#{url}&page=2").to_return(
+          status: 200,
+          headers: json,
+          body: JSON.generate([{ sha: "c", commit: { author: { date: "2020-01-03T00:00:00Z" }, message: "Third" }, parents: [{ sha: "b" }] },
+                               { sha: "a", commit: { author: { date: "2020-01-01T00:00:00Z" }, message: "First" }, parents: [] }])
+        )
+
+        aggregate_failures do
+          expect(fetcher.commits).to eq(
+            [{ "sha" => "c", "commit" => { "author" => { "date" => Time.utc(2020, 1, 3) }, "message" => "Third" }, "parents" => [{ "sha" => "b" }] },
+             { "sha" => "b", "commit" => { "author" => { "date" => Time.utc(2020, 1, 2) }, "message" => "Second" }, "parents" => [{ "sha" => "a" }] },
+             { "sha" => "a", "commit" => { "author" => { "date" => Time.utc(2020, 1, 1) }, "message" => "First" }, "parents" => [] }]
+          )
+          expect(first_page).to have_been_requested.once
+          expect(second_page).to have_been_requested.once
+        end
+      end
+
+      it "raises the error for a moved repository when GitHub answers 301" do
+        moved_to = "https://api.github.com/repositories/1/commits?per_page=100&sha=main"
+        stub_request(:get, url).to_return(status: 301, headers: json, body: JSON.generate(message: "Moved Permanently", url: moved_to))
+
+        expect { fetcher.commits }.to raise_error(GitHubChangelogGenerator::OctoFetcher::MovedPermanentlyError, moved_to)
+      end
+
+      it "aborts with the message for a wrong token when GitHub answers 401" do
+        stub_request(:get, url).to_return(status: 401, headers: json, body: JSON.generate(message: "Bad credentials"))
+
+        expect { fetcher.commits }.to raise_error(SystemExit, "Error: wrong GitHub token")
+      end
+
+      it "sleeps until the reset that GitHub reports when a page hits the rate limit, and asks for the page again" do
+        stub_request(:get, "https://api.github.com/repos/owner/repo")
+          .to_return(status: 200, headers: json.merge("X-RateLimit-Reset" => "4102444800"), body: JSON.generate(default_branch: "main"))
+        rate_limit = stub_request(:get, "https://api.github.com/rate_limit")
+                     .to_return(status: 200, headers: json.merge("X-RateLimit-Reset" => "1"), body: "{}")
+        stub_request(:get, url).to_return(
+          status: 200,
+          headers: json.merge("Link" => %(<#{url}&page=2>; rel="last")),
+          body: JSON.generate([{ sha: "b", commit: { author: { date: "2020-01-02T00:00:00Z" } } }])
+        )
+        second_page = stub_request(:get, "#{url}&page=2").to_return(
+          { status: 403, headers: json, body: JSON.generate(message: "API rate limit exceeded for user ID 1.") },
+          { status: 200, headers: json, body: JSON.generate([{ sha: "a", commit: { author: { date: "2020-01-01T00:00:00Z" } } }]) }
+        )
+        allow(GitHubChangelogGenerator::Helper.log).to receive(:error)
+        expect_any_instance_of(Async::Task).to receive(:sleep).with(0)
+        fetcher.default_branch
+
+        commits = fetcher.commits
+
+        aggregate_failures do
+          expect(commits.map { |commit| commit["sha"] }).to eq(%w[b a])
+          expect(rate_limit).to have_been_requested.once
+          expect(second_page).to have_been_requested.twice
+        end
+      end
+
+      context "with a start time for the commits" do
+        let(:options) { { user: "owner", project: "repo", release_branch: "main", since_commit: "2020-01-01 00:00:00" } }
+
+        it "asks GitHub for the commits since that time" do
+          list = stub_request(:get, "https://api.github.com/repos/owner/repo/commits")
+                 .with(query: { "per_page" => "100", "sha" => "main", "since" => "2020-01-01T00:00:00+00:00" })
+                 .to_return(status: 200, headers: json, body: "[]")
+
+          fetcher.commits
+
+          expect(list).to have_been_requested.once
+        end
+      end
+
+      context "with a GitHub Enterprise endpoint" do
+        let(:options) { { user: "owner", project: "repo", release_branch: "main", github_endpoint: "https://github.example.com/api/v3/" } }
+
+        it "asks that endpoint for the commits" do
+          stub_request(:get, "https://github.example.com/api/v3/repos/owner/repo/commits?per_page=100&sha=main")
+            .to_return(status: 200, headers: json, body: JSON.generate([{ sha: "a", commit: { author: { date: "2020-01-01T00:00:00Z" } } }]))
+
+          expect(fetcher.commits.map { |commit| commit["sha"] }).to eq(["a"])
+        end
+      end
+    end
   end
 
   context "when GraphQL can be used", :offline do

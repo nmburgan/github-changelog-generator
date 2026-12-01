@@ -5,6 +5,7 @@ require "faraday-http-cache"
 require "logger"
 require "active_support"
 require "active_support/core_ext/object/blank"
+require "active_support/core_ext/hash/indifferent_access"
 require "json"
 require "benchmark"
 

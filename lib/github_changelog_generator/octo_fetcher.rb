@@ -331,7 +331,7 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
               @commits.concat(new_commits)
             end
           else
-            iterate_pages(client, "commits", branch, parent: semaphore) do |new_commits|
+            iterate_commit_pages(branch, parent: semaphore) do |new_commits|
               @commits.concat(new_commits)
             end
           end
@@ -499,6 +499,56 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
           end
         end
       end
+    end
+
+    # Iterates through all pages of the commit list like #iterate_pages, and yields Hashes in place of Sawyer::Resources.
+    # Building the resources of every commit takes most of the time on a long history
+    #
+    # @param [String] branch
+    # @param [Async::Semaphore] parent
+    #
+    # @yield [Array <Hash>] The commits of a page, with the values that their Sawyer::Resources would have
+    #
+    # @return [void]
+    def iterate_commit_pages(branch, parent:)
+      path = "#{Octokit::Repository.path(user_project)}/commits"
+      options = DEFAULT_REQUEST_OPTIONS.merge(sha: branch).compact
+
+      last_response = check_github_response { commit_page(path, options) }
+      raise(MovedPermanentlyError, client.agent.decode_body(last_response.body)[:url]) if last_response.status == 301
+
+      yield(commit_hashes(last_response))
+
+      return unless (last = last_response.rels[:last])
+
+      parameters = querystring_as_hash(last.href)
+      last_page = Integer(parameters["page"])
+
+      (2..last_page).each do |page|
+        parent.async do
+          response = check_github_response { commit_page(path, options.merge(page: page)) }
+          yield(commit_hashes(response))
+        end
+      end
+    end
+
+    # Ask for a page of the commit list through Sawyer, because the Octokit method for it builds the resources
+    #
+    # @param [String] path
+    # @param [Hash] query
+    # @return [Sawyer::Response]
+    def commit_page(path, query)
+      client.agent.call(:get, path, nil, query: query)
+    rescue Octokit::TooManyRequests
+      # Octokit didn't see this request, so #check_github_response would read the reset time of an earlier response
+      client.rate_limit!
+      raise
+    end
+
+    # @param [Sawyer::Response] response a page of the commit list
+    # @return [Array <Hash>] the commits as Sawyer decodes them, without its resources
+    def commit_hashes(response)
+      client.agent.decode_body(response.body).map(&:with_indifferent_access)
     end
 
     # This is wrapper with rescue block
