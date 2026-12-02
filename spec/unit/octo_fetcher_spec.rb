@@ -72,6 +72,32 @@ describe GitHubChangelogGenerator::OctoFetcher do
     end
   end
 
+  describe "#client" do
+    it "sends requests that follow one another over the same connection" do
+      server = TCPServer.new("127.0.0.1", 0)
+      connections = 0
+      server_thread = Thread.new do
+        loop do
+          socket = server.accept
+          connections += 1
+          while (line = socket.gets)
+            socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") if line == "\r\n"
+          end
+        end
+      end
+      local_fetcher = GitHubChangelogGenerator::OctoFetcher.new(user: "owner", project: "repo", github_endpoint: "http://127.0.0.1:#{server.addr[1]}/")
+      WebMock.disable!
+
+      3.times { local_fetcher.client.get("repos/owner/repo") }
+
+      expect(connections).to eq(1)
+    ensure
+      WebMock.enable!
+      server_thread.kill
+      server.close
+    end
+  end
+
   describe "#fetch_all_tags" do
     context "when github_fetch_tags returns tags" do
       it "returns tags" do

@@ -2,6 +2,7 @@
 
 require "octokit"
 require "faraday-http-cache"
+require "faraday/net_http_persistent"
 require "logger"
 require "active_support"
 require "active_support/core_ext/object/blank"

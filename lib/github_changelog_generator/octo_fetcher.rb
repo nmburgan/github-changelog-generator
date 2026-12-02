@@ -59,7 +59,8 @@ module GitHubChangelogGenerator
         end
 
         builder.use Octokit::Response::RaiseError
-        builder.adapter Faraday.default_adapter
+        # A connection per request also means a DNS lookup per request, and some DNS servers refuse that many
+        builder.adapter :net_http_persistent, pool_size: MAXIMUM_CONNECTIONS
       end
     end
 
