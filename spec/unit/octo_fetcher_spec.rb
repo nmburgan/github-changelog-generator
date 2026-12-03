@@ -664,7 +664,7 @@ describe GitHubChangelogGenerator::OctoFetcher do
     context "when GitHub lists no commit", :offline do
       let(:options) { { user: "owner", project: "repo", release_branch: "main", since_commit: "2020-01-01 00:00:00" } }
 
-      it "asks for the commit list once and then for the commit of the tag" do
+      it "asks for the commit list, again when the commit lookup finds it empty, and then for the commit of the tag" do
         json = { "Content-Type" => "application/json" }
         list = stub_request(:get, %r{\Ahttps://api\.github\.com/repos/owner/repo/commits\?})
                .to_return(status: 200, headers: json, body: "[]")
@@ -675,7 +675,7 @@ describe GitHubChangelogGenerator::OctoFetcher do
 
         aggregate_failures do
           expect(date).to eq(Time.utc(2020, 1, 2))
-          expect(list).to have_been_requested.once
+          expect(list).to have_been_requested.twice
         end
       end
     end
@@ -1039,6 +1039,69 @@ describe GitHubChangelogGenerator::OctoFetcher do
         aggregate_failures do
           expect(dates).to eq([Time.utc(2020, 1, 2), Time.utc(2020, 1, 2)])
           expect(graphql).to have_received(:tag_dates).once
+        end
+      end
+
+      context "when GitHub answers the requests for the tag dates and the commit list" do
+        let(:options) { { user: "owner", project: "repo", token: VALID_TOKEN, graphql: true, release_branch: "main" } }
+        let(:commits_url) { "https://api.github.com/repos/owner/repo/commits?per_page=100&sha=main" }
+
+        before do
+          allow(fetcher).to receive(:commits).and_call_original
+          allow(GitHubChangelogGenerator::GraphQLFetcher).to receive(:new).and_call_original
+        end
+
+        # Answers the request for the tag dates with the given response once the commit list is asked for,
+        # and the request for the commit list with the commit of the tag, committed a day after the date GraphQL has
+        def stub_tag_dates_after_commit_list(tag_dates_response)
+          list_requested = false
+          list_requested_notification = Async::Notification.new
+          stub_request(:post, "https://api.github.com/graphql").to_return do
+            # When the commit list is never asked for, the guard ends the wait
+            Async::Task.current.with_timeout(1) { list_requested_notification.wait until list_requested }
+            tag_dates_response
+          end
+          stub_request(:get, commits_url).to_return do
+            list_requested = true
+            list_requested_notification.signal
+            commit = { sha: "abc", commit: { author: { date: "2020-01-02T00:00:00Z" }, committer: { date: "2020-01-02T00:00:00Z" } }, parents: [] }
+            { status: 200, headers: json, body: JSON.generate([commit]) }
+          end
+        end
+
+        it "asks for the tag dates and the commit list at once, and returns the date GraphQL has" do
+          refs = { pageInfo: { hasNextPage: false }, nodes: [{ target: { oid: "abc", committedDate: "2020-01-01T00:00:00Z" } }] }
+          stub_tag_dates_after_commit_list(status: 200, headers: json, body: JSON.generate(data: { repository: { refs: refs } }))
+
+          # The generator asks for the dates inside a reactor
+          expect(Sync { fetcher.fetch_date_of_tag(tag) }).to eq(date)
+        end
+
+        it "warns and takes the date from the commit list when the request for the tag dates fails" do
+          stub_tag_dates_after_commit_list(status: 502)
+          allow(GitHubChangelogGenerator::Helper.log).to receive(:warn)
+
+          aggregate_failures do
+            expect(Sync { fetcher.fetch_date_of_tag(tag) }).to eq(Time.utc(2020, 1, 2))
+            expect(GitHubChangelogGenerator::Helper.log).to have_received(:warn).with(/Octokit::BadGateway/)
+          end
+        end
+
+        it "stops the request for the tag dates when the commit list fails, and raises the error of the commit list" do
+          in_flight = false
+          stub_request(:post, "https://api.github.com/graphql").to_return do
+            in_flight = true
+            # Stays open until it is stopped. Without the stop, the guard ends the wait
+            Async::Task.current.with_timeout(1) { Async::Notification.new.wait }
+          ensure
+            in_flight = false
+          end
+          stub_request(:get, commits_url).to_return(status: 502, headers: json, body: "{}")
+
+          Sync do
+            expect { fetcher.fetch_date_of_tag(tag) }.to raise_error(Octokit::BadGateway)
+            expect(in_flight).to be(false)
+          end
         end
       end
     end

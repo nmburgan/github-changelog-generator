@@ -297,11 +297,17 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
     #
     # @return [Time] time of specified tag
     def fetch_date_of_tag(tag)
-      @tag_dates ||= from_graphql(&:tag_dates)
-      if (date = @tag_dates[tag["commit"]["sha"]])
-        # Load the commit list as the lookup below does. A request that fails here stops the run,
-        # while the generator rescues the errors of later commit lookups
+      @tag_dates ||= Sync do |task|
+        tag_dates = task.async { from_graphql(&:tag_dates) }
+        # Load the commit list next to the tag dates, as the lookup below does. A request that fails here
+        # stops the run, while the generator rescues the errors of later commit lookups
         commits
+        tag_dates.wait
+      ensure
+        # No request outlives the call, also when the commit list fails
+        tag_dates.stop
+      end
+      if (date = @tag_dates[tag["commit"]["sha"]])
         return date
       end
 
