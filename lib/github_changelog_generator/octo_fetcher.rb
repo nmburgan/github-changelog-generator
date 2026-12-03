@@ -43,6 +43,18 @@ module GitHubChangelogGenerator
       @commits_in_tag_cache = {}
     end
 
+    # Has a request wait for a free connection, as the connection pool fails a request that finds none within half a second
+    class RequestLimit < Faraday::Middleware
+      def initialize(app, limit)
+        super(app)
+        @semaphore = Async::Semaphore.new(limit)
+      end
+
+      def call(env)
+        @semaphore.acquire { @app.call(env) }
+      end
+    end
+
     def middleware
       Faraday::RackBuilder.new do |builder|
         if @http_cache
@@ -59,6 +71,7 @@ module GitHubChangelogGenerator
         end
 
         builder.use Octokit::Response::RaiseError
+        builder.use RequestLimit, MAXIMUM_CONNECTIONS
         # A connection per request also means a DNS lookup per request, and some DNS servers refuse that many
         builder.adapter :net_http_persistent, pool_size: MAXIMUM_CONNECTIONS
       end

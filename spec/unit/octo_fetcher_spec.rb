@@ -96,6 +96,36 @@ describe GitHubChangelogGenerator::OctoFetcher do
       server_thread.kill
       server.close
     end
+
+    it "lets no more requests reach the connection pool at once than it has connections, and has the others wait", :offline do
+      stub_request(:get, "https://api.github.com/repos/owner/repo")
+        .to_return(status: 200, headers: { "Content-Type" => "application/json" }, body: JSON.generate(name: "repo"))
+      in_flight = 0
+      most_in_flight = 0
+      all_started = false
+      start = Async::Condition.new
+      allow_any_instance_of(Faraday::Adapter::NetHttpPersistent).to receive(:call).and_wrap_original do |adapter_call, env|
+        in_flight += 1
+        most_in_flight = [most_in_flight, in_flight].max
+        start.wait until all_started
+        adapter_call.call(env)
+      ensure
+        in_flight -= 1
+      end
+      requests = GitHubChangelogGenerator::OctoFetcher::MAXIMUM_CONNECTIONS + 1
+
+      names = Sync do
+        tasks = Array.new(requests) { Async { fetcher.client.get("repos/owner/repo")[:name] } }
+        all_started = true
+        start.signal
+        tasks.map(&:wait)
+      end
+
+      aggregate_failures do
+        expect(names).to eq(Array.new(requests, "repo"))
+        expect(most_in_flight).to eq(GitHubChangelogGenerator::OctoFetcher::MAXIMUM_CONNECTIONS)
+      end
+    end
   end
 
   describe "#fetch_all_tags" do
