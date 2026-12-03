@@ -102,6 +102,25 @@ describe GitHubChangelogGenerator::GraphQLFetcher, :offline do
       end
     end
 
+    it "makes the requests at once, and returns each item's own answer in item order when a later request is answered first" do
+      requested = []
+      second_requested = Async::Notification.new
+      stub_request(:post, "https://api.github.com/graphql").to_return do |request|
+        numbers = JSON.parse(request.body)["query"].scan(/n(\d+): /).flatten.map(&:to_i)
+        requested << numbers.first
+        second_requested.signal if numbers.first == 51
+        # The first request waits until the second is made, so the second is answered first. When the second never comes, the guard ends the wait
+        Async::Task.current.with_timeout(1) { second_requested.wait until requested.include?(51) } if numbers.first == 1
+        repository = numbers.to_h { |number| ["n#{number}", closed_by(oid: "c#{number}")] }
+        { status: 200, headers: { "Content-Type" => "application/json" }, body: JSON.generate(data: { repository: repository }) }
+      end
+
+      # The generator asks for the events inside a reactor
+      found = Sync { fetcher.events((1..51).map { |number| { "number" => number } }) }
+
+      expect(found.to_a).to eq((1..51).map { |number| [number, [{ "event" => "closed", "commit_id" => "c#{number}" }]] })
+    end
+
     it "refuses a number that is not an integer" do
       expect { fetcher.events([{ "number" => "1) { id } n2: issue(number: 2" }]) }.to raise_error(ArgumentError)
     end

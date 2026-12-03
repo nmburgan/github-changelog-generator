@@ -2,6 +2,7 @@
 
 require "json"
 require "time"
+require "async"
 
 module GitHubChangelogGenerator
   # A Fetcher responsible for requests to GitHub's GraphQL API. It gets in one request
@@ -96,17 +97,27 @@ module GitHubChangelogGenerator
     private
 
     # Query one repository field per item. GitHub has no list of events or comments
-    # for chosen numbers, so each item becomes a field of its own in the query
+    # for chosen numbers, so each item becomes a field of its own in the query.
+    # The requests for all items go out at once
     #
     # @param [Array] items issues or pull requests
     # @param [String] field repository field that takes a number
     # @param [String] selection what to select on that field
     # @return [Hash] GitHub's answer for each item, by number
     def batched(items, field, selection)
-      items.map { |item| Integer(item["number"]) }.each_slice(MAXIMUM_ITEMS_PER_REQUEST).each_with_object({}) do |numbers, nodes|
-        fields = numbers.map { |number| "n#{number}: #{field}(number: #{number}) #{selection}" }
-        repository = query("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { #{fields.join(' ')} } }")
-        numbers.each { |number| nodes[number] = repository["n#{number}"] }
+      slices = items.map { |item| Integer(item["number"]) }.each_slice(MAXIMUM_ITEMS_PER_REQUEST).to_a
+      Sync do |task|
+        requests = slices.map do |numbers|
+          fields = numbers.map { |number| "n#{number}: #{field}(number: #{number}) #{selection}" }
+          task.async { query("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { #{fields.join(' ')} } }") }
+        end
+        slices.zip(requests).each_with_object({}) do |(numbers, request), nodes|
+          repository = request.wait
+          numbers.each { |number| nodes[number] = repository["n#{number}"] }
+        end
+      ensure
+        # No request outlives the call, also when one fails
+        requests.each(&:stop)
       end
     end
 

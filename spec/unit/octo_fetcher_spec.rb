@@ -964,6 +964,41 @@ describe GitHubChangelogGenerator::OctoFetcher do
       end
     end
 
+    it "stops the other GraphQL requests of a call when one fails, before it warns and uses the REST API" do
+      allow(GitHubChangelogGenerator::GraphQLFetcher).to receive(:new).and_call_original
+      allow(GitHubChangelogGenerator::Helper.log).to receive(:warn)
+      in_flight = 0
+      second_made = false
+      second_requested = Async::Notification.new
+      stub_request(:post, "https://api.github.com/graphql").to_return do |request|
+        in_flight += 1
+        if request.body.include?("n51:")
+          second_made = true
+          second_requested.signal
+          # Stays open until it is stopped. Without the stop, the guard ends the wait
+          Async::Task.current.with_timeout(1) { Async::Notification.new.wait }
+        else
+          Async::Task.current.with_timeout(1) { second_requested.wait until second_made }
+          { status: 502 }
+        end
+      ensure
+        in_flight -= 1
+      end
+      in_flight_at_rest = []
+      stub_request(:get, %r{\Ahttps://api\.github\.com/repos/owner/repo/issues/\d+/events\?}).to_return do
+        in_flight_at_rest << in_flight
+        { status: 200, headers: json, body: "[]" }
+      end
+
+      # The generator asks for the events inside a reactor
+      Sync { fetcher.fetch_events_async((1..51).map { |number| { "number" => number } }) }
+
+      aggregate_failures do
+        expect(in_flight_at_rest).to eq(Array.new(51, 0))
+        expect(GitHubChangelogGenerator::Helper.log).to have_received(:warn).with(/Octokit::BadGateway/)
+      end
+    end
+
     describe "#fetch_date_of_tag" do
       let(:tag) { { "name" => "v1", "commit" => { "sha" => "abc" } } }
       let(:date) { Time.utc(2020, 1, 1) }
