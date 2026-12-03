@@ -243,6 +243,21 @@ describe GitHubChangelogGenerator::OctoFetcher do
         expect(tags.size).to eq(4)
       end
     end
+
+    context "when GitHub lists no tags", :offline do
+      let(:options) { { user: "owner", project: "repo" } }
+
+      it "returns no tags and warns" do
+        stub_request(:get, "https://api.github.com/repos/owner/repo/tags?per_page=100")
+          .to_return(status: 200, headers: { "Content-Type" => "application/json" }, body: "[]")
+        allow(GitHubChangelogGenerator::Helper.log).to receive(:warn)
+
+        aggregate_failures do
+          expect(fetcher.github_fetch_tags).to eq([])
+          expect(GitHubChangelogGenerator::Helper.log).to have_received(:warn).with(/Can't find any tags/)
+        end
+      end
+    end
   end
 
   describe "#fetch_closed_issues_and_pr" do
@@ -397,6 +412,101 @@ describe GitHubChangelogGenerator::OctoFetcher do
 
         pr = pull_requests.first
         expect(pr.keys).to eq(%w[url id html_url diff_url patch_url issue_url number state locked title user body created_at updated_at closed_at merged_at merge_commit_sha assignee assignees milestone commits_url review_comments_url review_comment_url comments_url statuses_url head base _links])
+      end
+    end
+  end
+
+  context "when GitHub splits a list into pages", :offline do
+    let(:options) { { user: "owner", project: "repo" } }
+    let(:json) { { "Content-Type" => "application/json" } }
+
+    # Answers every request for the list with 1 item that carries the number of the page, and links to the next
+    # and the last page. Yields the number of the page before it answers
+    def stub_pages(path, last_page)
+      url = "https://api.github.com/repos/owner/repo/#{path}"
+      stub_request(:get, /\A#{Regexp.escape(url)}\?/).to_return do |request|
+        page = Integer(request.uri.query_values.fetch("page", "1"))
+        yield page
+        headers = page < last_page ? json.merge("Link" => %(<#{url}?page=#{page + 1}>; rel="next", <#{url}?page=#{last_page}>; rel="last")) : json
+        { status: 200, headers: headers, body: JSON.generate([{ number: page }]) }
+      end
+    end
+
+    shared_examples_for "a list whose pages after the first are asked for at once" do |path|
+      it "asks for the pages after the first at once, and returns the items in page order when a later page is answered first" do
+        requested = []
+        page_3_requested = Async::Notification.new
+        stub_pages(path, 3) do |page|
+          requested << page
+          page_3_requested.signal if page == 3
+          # Page 2 waits until page 3 is asked for, so page 3 is answered first. When page 3 never comes, the guard ends the wait
+          Async::Task.current.with_timeout(1) { page_3_requested.wait until requested.include?(3) } if page == 2
+        end
+
+        # The generator asks for the lists inside a reactor
+        expect(Sync { items }).to eq([{ "number" => 1 }, { "number" => 2 }, { "number" => 3 }])
+      end
+    end
+
+    describe "#github_fetch_tags" do
+      it_behaves_like "a list whose pages after the first are asked for at once", "tags" do
+        let(:items) { fetcher.github_fetch_tags }
+      end
+
+      it "raises the error of a page after the first that fails" do
+        url = "https://api.github.com/repos/owner/repo/tags?per_page=100"
+        stub_request(:get, url)
+          .to_return(status: 200, headers: json.merge("Link" => %(<#{url}&page=2>; rel="next", <#{url}&page=2>; rel="last")), body: "[]")
+        stub_request(:get, "#{url}&page=2").to_return(status: 502, headers: json, body: "{}")
+
+        expect { fetcher.github_fetch_tags }.to raise_error(Octokit::BadGateway)
+      end
+
+      it "follows the next links when the first page names no last page" do
+        url = "https://api.github.com/repos/owner/repo/tags?per_page=100"
+        stub_request(:get, url)
+          .to_return(status: 200, headers: json.merge("Link" => %(<#{url}&page=2>; rel="next")), body: JSON.generate([{ number: 1 }]))
+        stub_request(:get, "#{url}&page=2").to_return(status: 200, headers: json, body: JSON.generate([{ number: 2 }]))
+
+        expect(fetcher.github_fetch_tags).to eq([{ "number" => 1 }, { "number" => 2 }])
+      end
+
+      it "aborts with the message for a wrong token when a page after the first answers 401" do
+        url = "https://api.github.com/repos/owner/repo/tags?per_page=100"
+        stub_request(:get, url)
+          .to_return(status: 200, headers: json.merge("Link" => %(<#{url}&page=2>; rel="next", <#{url}&page=2>; rel="last")), body: "[]")
+        stub_request(:get, "#{url}&page=2").to_return(status: 401, headers: json, body: JSON.generate(message: "Bad credentials"))
+        allow(GitHubChangelogGenerator::Helper.log).to receive(:error)
+
+        expect { Sync { fetcher.github_fetch_tags } }.to raise_error(SystemExit, "Error: wrong GitHub token")
+      end
+    end
+
+    describe "#fetch_closed_issues_and_pr" do
+      it_behaves_like "a list whose pages after the first are asked for at once", "issues" do
+        let(:items) { fetcher.fetch_closed_issues_and_pr.first }
+      end
+
+      context "with a maximum number of issues" do
+        let(:options) { { user: "owner", project: "repo", max_issues: 2 } }
+
+        it "asks for one page after the other, and stops after the page that reaches the maximum" do
+          requested = []
+          stub_pages("issues", 3) { |page| requested << page }
+
+          issues, _pull_requests = fetcher.fetch_closed_issues_and_pr
+
+          aggregate_failures do
+            expect(issues).to eq([{ "number" => 1 }, { "number" => 2 }])
+            expect(requested).to eq([1, 1, 2])
+          end
+        end
+      end
+    end
+
+    describe "#fetch_closed_pull_requests" do
+      it_behaves_like "a list whose pages after the first are asked for at once", "pulls" do
+        let(:items) { fetcher.fetch_closed_pull_requests }
       end
     end
   end

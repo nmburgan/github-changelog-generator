@@ -149,7 +149,7 @@ module GitHubChangelogGenerator
       page_i = 0
       count_pages = calculate_pages(client, "tags", {})
 
-      iterate_pages(client, "tags") do |new_tags|
+      iterate_pages(client, "tags", parent: Async::Semaphore.new(MAXIMUM_CONNECTIONS)) do |new_tags|
         page_i += PER_PAGE_NUMBER
         print_in_same_line("Fetching tags... #{page_i}/#{count_pages * PER_PAGE_NUMBER}")
         tags.concat(new_tags)
@@ -182,7 +182,10 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
       page_i = 0
       count_pages = calculate_pages(client, "issues", closed_pr_options)
 
-      iterate_pages(client, "issues", **closed_pr_options) do |new_issues|
+      # The list stops at the maximum number of issues only when its pages come one after the other
+      semaphore = Async::Semaphore.new(MAXIMUM_CONNECTIONS) unless @options[:max_issues]
+
+      iterate_pages(client, "issues", parent: semaphore, **closed_pr_options) do |new_issues|
         page_i += PER_PAGE_NUMBER
         print_in_same_line("Fetching issues... #{page_i}/#{count_pages * PER_PAGE_NUMBER}")
         issues.concat(new_issues)
@@ -206,7 +209,7 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
       page_i = 0
       count_pages = calculate_pages(client, "pull_requests", options)
 
-      iterate_pages(client, "pull_requests", **options) do |new_pr|
+      iterate_pages(client, "pull_requests", parent: Async::Semaphore.new(MAXIMUM_CONNECTIONS), **options) do |new_pr|
         page_i += PER_PAGE_NUMBER
         log_string = "Fetching merged dates... #{page_i}/#{count_pages * PER_PAGE_NUMBER}"
         print_in_same_line(log_string)
@@ -495,22 +498,23 @@ Make sure, that you push tags to remote repo via 'git push --tags'"
 
       yield(last_response.data)
 
-      if parent.nil?
-        # The snail visits one leaf at a time:
+      last = last_response.rels[:last]
+      if parent.nil? || last.nil?
+        # The snail visits one leaf at a time, also when GitHub names no last page:
         until (next_one = last_response.rels[:next]).nil?
           last_response = check_github_response { next_one.get }
           yield(last_response.data)
         end
-      elsif (last = last_response.rels[:last])
-        # OR we bring out the gatling gun:
+      else
+        # OR we bring out the gatling gun, and hand on the pages in their order:
         parameters = querystring_as_hash(last.href)
         last_page = Integer(parameters["page"])
 
-        (2..last_page).each do |page|
-          parent.async do
-            data = check_github_response { client.send(method, user_project, *arguments, page: page, **options) }
-            yield data
+        Sync do
+          pages = (2..last_page).map do |page|
+            parent.async { check_github_response { client.send(method, user_project, *arguments, page: page, **options) } }
           end
+          pages.each { |task| yield(task.wait) }
         end
       end
     end
